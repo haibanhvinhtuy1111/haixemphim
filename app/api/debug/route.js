@@ -110,6 +110,17 @@ async function handleProxy(req, proxyUrl, refUrl) {
   }
 }
 
+export async function OPTIONS() {
+  return new Response(null, {
+    status: 204,
+    headers: {
+      "access-control-allow-origin": "*",
+      "access-control-allow-methods": "GET, POST, OPTIONS",
+      "access-control-allow-headers": "*"
+    }
+  });
+}
+
 export async function POST(req) {
   const { searchParams } = new URL(req.url);
   const proxy = searchParams.get("proxy");
@@ -147,6 +158,8 @@ export async function GET(req) {
       });
 
       let html = await r.text();
+      // Remove cross-origin fetch preloads that fail CORS checks inside proxied iframe
+      html = html.replace(/<link[^>]+rel=["']preload["'][^>]*>/gi, "");
 
       const injectScript = `<script>
 (function() {

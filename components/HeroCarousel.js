@@ -10,6 +10,7 @@ import {
   PlayIcon,
   StarIcon
 } from "./Icons";
+import { openQuickPreview } from "./QuickPreviewModal";
 
 const stripHtml = (s) =>
   typeof s === "string" ? s.replace(/<[^>]+>/g, "").trim() : "";
@@ -151,13 +152,14 @@ export default function HeroCarousel({ items = [] }) {
 
             <FavoriteButton movie={active} variant="glass" />
 
-            <Link
-              href={`/phim/${encodeURIComponent(active.slug)}#thong-tin`}
+            <button
+              type="button"
               className="btn btn--glass hero__btn-info"
+              onClick={() => openQuickPreview(active)}
             >
               <InfoIcon size={18} />
-              <span>Chi tiết</span>
-            </Link>
+              <span>Xem nhanh</span>
+            </button>
           </div>
         </div>
       </div>

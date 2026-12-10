@@ -13,7 +13,9 @@ function BottomNavInner() {
   const hasFilter = Boolean(
     searchParams.get("type") ||
       searchParams.get("genre") ||
-      searchParams.get("country")
+      searchParams.get("country") ||
+      searchParams.get("year") ||
+      searchParams.get("sort")
   );
 
   useEffect(() => {

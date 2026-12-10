@@ -3,7 +3,8 @@ import { useEffect, useState } from "react";
 import Link from "next/link";
 import { img } from "../lib/api";
 import { isFavorite, STORAGE_EVENT, toggleFavorite } from "../lib/storage";
-import { HeartIcon, PlayIcon, StarIcon } from "./Icons";
+import { HeartIcon, InfoIcon, PlayIcon, StarIcon } from "./Icons";
+import { openQuickPreview } from "./QuickPreviewModal";
 import { showToast } from "./Toast";
 
 const str = (v) =>
@@ -54,6 +55,12 @@ export default function MovieCard(props) {
     );
   };
 
+  const handlePreviewClick = (e) => {
+    e.preventDefault();
+    e.stopPropagation();
+    openQuickPreview(m);
+  };
+
   return (
     <Link
       href={`/phim/${encodeURIComponent(slug)}`}
@@ -89,15 +96,27 @@ export default function MovieCard(props) {
           </div>
         )}
 
-        <button
-          type="button"
-          className={`mcard__fav ${saved ? "mcard__fav--saved" : ""}`}
-          onClick={handleFavClick}
-          aria-label={saved ? "Bỏ lưu phim" : "Lưu vào danh sách"}
-          title={saved ? "Bỏ lưu" : "Lưu vào danh sách"}
-        >
-          <HeartIcon size={14} filled={saved} />
-        </button>
+        <div className="mcard__actions-col">
+          <button
+            type="button"
+            className={`mcard__fav ${saved ? "mcard__fav--saved" : ""}`}
+            onClick={handleFavClick}
+            aria-label={saved ? "Bỏ lưu phim" : "Lưu vào danh sách"}
+            title={saved ? "Bỏ lưu" : "Lưu vào danh sách"}
+          >
+            <HeartIcon size={14} filled={saved} />
+          </button>
+
+          <button
+            type="button"
+            className="mcard__info"
+            onClick={handlePreviewClick}
+            aria-label={`Xem nhanh ${name}`}
+            title="Xem nhanh mô tả & Trailer"
+          >
+            <InfoIcon size={14} />
+          </button>
+        </div>
 
         {vote && (
           <span className="mcard__rating">

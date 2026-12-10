@@ -1,6 +1,7 @@
 import "./globals.css";
 import Navbar from "../components/Navbar";
 import BottomNav from "../components/BottomNav";
+import QuickPreviewModal from "../components/QuickPreviewModal";
 import ToastHost from "../components/Toast";
 
 export const metadata = {
@@ -52,6 +53,7 @@ export default function RootLayout({ children }) {
           </div>
         </footer>
         <BottomNav />
+        <QuickPreviewModal />
         <ToastHost />
       </body>
     </html>

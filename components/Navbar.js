@@ -28,7 +28,13 @@ const DESKTOP_LINKS = [
 function DesktopNavLinks() {
   const pathname = usePathname();
   const searchParams = useSearchParams();
-  const activeType = searchParams.get("type") || searchParams.get("genre") || searchParams.get("country") || "";
+  const activeType =
+    searchParams.get("type") ||
+    searchParams.get("genre") ||
+    searchParams.get("country") ||
+    searchParams.get("year") ||
+    searchParams.get("sort") ||
+    "";
 
   return (
     <nav className="nav-links" aria-label="Danh mục chính">
