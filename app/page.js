@@ -1,17 +1,17 @@
 import Link from "next/link";
+import CatalogFilters from "../components/CatalogFilters";
 import HeroCarousel from "../components/HeroCarousel";
 import MovieCard from "../components/MovieCard";
 import MovieRow from "../components/MovieRow";
 import Pagination from "../components/Pagination";
 import PersonalRails from "../components/PersonalRails";
+import TopTenRow from "../components/TopTenRow";
 import {
   CATEGORIES,
   COUNTRIES,
   GENRES,
-  getByCountry,
-  getByGenre,
+  getFilteredMovies,
   getHomeData,
-  getList,
   search
 } from "../lib/api";
 
@@ -24,28 +24,36 @@ const QUICK_LINKS = [
   { label: "Phim bộ", href: "/?type=phim-bo" },
   { label: "Phim lẻ", href: "/?type=phim-le" },
   { label: "Hoạt hình", href: "/?type=hoat-hinh" },
+  { label: "Top điểm cao", href: "/?type=phim-moi-cap-nhat&sort=tmdb" },
+  { label: "Năm 2026", href: "/?year=2026" },
   { label: "Hành động", href: "/?genre=hanh-dong" },
   { label: "Hàn Quốc", href: "/?country=han-quoc" },
   { label: "Trung Quốc", href: "/?country=trung-quoc" },
   { label: "Âu Mỹ", href: "/?country=au-my" },
   { label: "Tình cảm", href: "/?genre=tinh-cam" },
   { label: "Kinh dị", href: "/?genre=kinh-di" },
-  { label: "Viễn tưởng", href: "/?genre=vien-tuong" },
-  { label: "Cổ trang", href: "/?genre=co-trang" }
+  { label: "Viễn tưởng", href: "/?genre=vien-tuong" }
 ];
 
-function resolveCatalogHeading({ type, genre, country, q }) {
+function resolveCatalogHeading({ type, genre, country, year, q }) {
   if (q) return `Kết quả cho “${q}”`;
+  const parts = [];
+  if (type) {
+    const found = CATEGORIES.find((t) => t.key === type);
+    if (found) parts.push(found.label);
+  }
   if (genre) {
     const found = GENRES.find((g) => g.key === genre);
-    return found ? `Thể loại: ${found.label}` : `Thể loại: ${genre}`;
+    parts.push(found ? found.label : genre);
   }
   if (country) {
     const found = COUNTRIES.find((c) => c.key === country);
-    return found ? `Phim ${found.label}` : `Quốc gia: ${country}`;
+    parts.push(found ? found.label : country);
   }
-  const found = CATEGORIES.find((t) => t.key === type);
-  return found ? found.label : "Kho phim";
+  if (year) {
+    parts.push(`Năm ${year}`);
+  }
+  return parts.length > 0 ? parts.join(" · ") : "Kho phim";
 }
 
 export default async function HomePage({ searchParams }) {
@@ -54,14 +62,18 @@ export default async function HomePage({ searchParams }) {
     const type = str(sp.type);
     const genre = str(sp.genre);
     const country = str(sp.country);
+    const year = str(sp.year);
+    const sort = str(sp.sort) || "newest";
     const q = str(sp.q || sp.keyword);
     const page = Math.max(1, Number(sp.page) || 1);
 
-    const isCatalogMode = Boolean(type || genre || country || q || page > 1);
+    const isCatalogMode = Boolean(
+      type || genre || country || year || sort !== "newest" || q || page > 1
+    );
 
     // Default Personal Netflix Discovery Home
     if (!isCatalogMode) {
-      const { hero, rails } = await getHomeData();
+      const { hero, topTen, rails } = await getHomeData();
 
       return (
         <main>
@@ -80,6 +92,8 @@ export default async function HomePage({ searchParams }) {
 
             <div className="home-sections">
               <PersonalRails />
+
+              <TopTenRow items={topTen} />
 
               {rails.length === 0 ? (
                 <div className="notice">
@@ -101,25 +115,28 @@ export default async function HomePage({ searchParams }) {
       );
     }
 
-    // Filtered Catalog Explorer Mode
-    const activeType = !genre && !country && !q ? type || "phim-moi-cap-nhat" : "";
+    // Filtered Catalog Explorer Mode (Multi-Filter + Sorting)
     const data = q
       ? await search(q, page)
-      : genre
-      ? await getByGenre(genre, page)
-      : country
-      ? await getByCountry(country, page)
-      : await getList(activeType, page);
+      : await getFilteredMovies({ type, genre, country, year, sort, page });
 
     const items = Array.isArray(data?.items) ? data.items : [];
     const totalPages = Math.max(1, Number(data?.totalPages) || 1);
-    const heading = resolveCatalogHeading({ type: activeType, genre, country, q });
+    const heading = resolveCatalogHeading({ type, genre, country, year, q });
 
     const buildPageHref = (targetPage) => {
-      if (q) return `/?q=${encodeURIComponent(q)}&page=${targetPage}`;
-      if (genre) return `/?genre=${encodeURIComponent(genre)}&page=${targetPage}`;
-      if (country) return `/?country=${encodeURIComponent(country)}&page=${targetPage}`;
-      return `/?type=${encodeURIComponent(activeType)}&page=${targetPage}`;
+      const params = new URLSearchParams();
+      if (q) {
+        params.set("q", q);
+      } else {
+        if (type) params.set("type", type);
+        if (genre) params.set("genre", genre);
+        if (country) params.set("country", country);
+        if (year) params.set("year", year);
+        if (sort && sort !== "newest") params.set("sort", sort);
+      }
+      params.set("page", String(targetPage));
+      return `/?${params.toString()}`;
     };
 
     return (
@@ -138,62 +155,23 @@ export default async function HomePage({ searchParams }) {
             </Link>
           </div>
 
-          <div className="filter-panel">
-            <div className="filter-group">
-              <span className="filter-group__label">Danh mục</span>
-              <div className="filter-group__chips no-scrollbar">
-                {CATEGORIES.map((c) => (
-                  <Link
-                    key={c.key}
-                    href={`/?type=${encodeURIComponent(c.key)}`}
-                    className={`pill-link ${activeType === c.key ? "pill-link--active" : ""}`}
-                  >
-                    {c.label}
-                  </Link>
-                ))}
-              </div>
-            </div>
-
-            <div className="filter-group">
-              <span className="filter-group__label">Thể loại</span>
-              <div className="filter-group__chips no-scrollbar">
-                {GENRES.map((g) => (
-                  <Link
-                    key={g.key}
-                    href={`/?genre=${encodeURIComponent(g.key)}`}
-                    className={`pill-link ${genre === g.key ? "pill-link--active" : ""}`}
-                  >
-                    {g.label}
-                  </Link>
-                ))}
-              </div>
-            </div>
-
-            <div className="filter-group">
-              <span className="filter-group__label">Quốc gia</span>
-              <div className="filter-group__chips no-scrollbar">
-                {COUNTRIES.map((c) => (
-                  <Link
-                    key={c.key}
-                    href={`/?country=${encodeURIComponent(c.key)}`}
-                    className={`pill-link ${country === c.key ? "pill-link--active" : ""}`}
-                  >
-                    {c.label}
-                  </Link>
-                ))}
-              </div>
-            </div>
-          </div>
+          <CatalogFilters
+            type={type}
+            genre={genre}
+            country={country}
+            year={year}
+            sort={sort}
+          />
         </div>
 
         {items.length === 0 ? (
           <div className="empty-state">
             <h2 className="empty-state__title">Chưa có phim phù hợp</h2>
             <p className="empty-state__desc">
-              Không tải được danh sách phim cho bộ lọc này. Hãy thử chọn danh mục khác hoặc quay lại trang chủ.
+              Không tìm thấy phim nào khớp tổ hợp bộ lọc này. Hãy thử bỏ bớt điều kiện hoặc chọn năm khác.
             </p>
-            <Link href="/" className="btn btn--primary">
-              Về trang chủ
+            <Link href="/?type=phim-moi-cap-nhat" className="btn btn--primary">
+              Xem tất cả phim mới
             </Link>
           </div>
         ) : (

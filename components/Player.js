@@ -45,15 +45,67 @@ function getYoutubeEmbed(url) {
   return m ? `https://www.youtube.com/embed/${m[1]}?autoplay=1` : "";
 }
 
-const CHUNK_SIZE = 40;
+/**
+ * KKPhim raw .m3u8 URLs (kvp1202 / phim1280 / kkphimplayer) are token-gated and return 404
+ * when fetched directly via hls.js, whereas player.phimapi.com resolves them cleanly in embed mode.
+ */
+function shouldDefaultToEmbed(server, m3u8Url, embedUrl) {
+  if (!embedUrl) return false;
+  if (!m3u8Url) return true;
+  if (server?.preferEmbed) return true;
+  if (/kvp1202\.com|phim1280\.tv|kkphimplayer/i.test(m3u8Url)) return true;
+  if (/player\.phimapi\.com/i.test(embedUrl)) return true;
+  return false;
+}
 
-export default function Player({ servers = [], movie = null }) {
+function dedupeMergeServers(current, incoming) {
+  const existingSigs = new Set(
+    current.map((s) => {
+      const f = s?.server_data?.[0];
+      return `${s?.server_name}|${f?.link_embed || f?.link_m3u8 || ""}`;
+    })
+  );
+  const additions = [];
+  for (const sv of incoming || []) {
+    if (!Array.isArray(sv?.server_data) || sv.server_data.length === 0) continue;
+    const f = sv.server_data[0];
+    const sig = `${sv.server_name}|${f?.link_embed || f?.link_m3u8 || ""}`;
+    if (existingSigs.has(sig)) continue;
+    existingSigs.add(sig);
+    additions.push(sv);
+  }
+  return additions;
+}
+
+const CHUNK_SIZE = 40;
+const SPEEDS = [0.75, 1, 1.25, 1.5, 2];
+
+export default function Player({
+  servers: initialServers = [],
+  movie = null,
+  hasCleanServer = false
+}) {
+  const [serverList, setServerList] = useState(() =>
+    Array.isArray(initialServers)
+      ? initialServers.filter((s) => Array.isArray(s?.server_data) && s.server_data.length > 0)
+      : []
+  );
+
+  // Reset servers if route changes to another movie
+  useEffect(() => {
+    setServerList(
+      Array.isArray(initialServers)
+        ? initialServers.filter((s) => Array.isArray(s?.server_data) && s.server_data.length > 0)
+        : []
+    );
+    setFailedServers({});
+    setDiscoveredCleanIdx(null);
+  }, [movie?.slug, initialServers]);
+
   const validServers = useMemo(
     () =>
-      Array.isArray(servers)
-        ? servers.filter((s) => Array.isArray(s?.server_data) && s.server_data.length > 0)
-        : [],
-    [servers]
+      serverList.filter((s) => Array.isArray(s?.server_data) && s.server_data.length > 0),
+    [serverList]
   );
 
   const [sIdx, setSIdx] = useState(0);
@@ -71,6 +123,10 @@ export default function Player({ servers = [], movie = null }) {
   const [nextCountdown, setNextCountdown] = useState(null);
   const [seekHud, setSeekHud] = useState("");
   const [showShortcuts, setShowShortcuts] = useState(false);
+  const [playbackRate, setPlaybackRate] = useState(1);
+  const [failedServers, setFailedServers] = useState({});
+  const [loadingBackup, setLoadingBackup] = useState(false);
+  const [discoveredCleanIdx, setDiscoveredCleanIdx] = useState(null);
 
   const videoRef = useRef(null);
   const lastSaveRef = useRef(0);
@@ -86,6 +142,8 @@ export default function Player({ servers = [], movie = null }) {
   const embedUrl = pickEmbed(currentEp);
   const trailerEmbed = getYoutubeEmbed(movie?.trailer_url);
 
+  const preferEmbed = shouldDefaultToEmbed(currentServer, m3u8Url, embedUrl);
+
   const useM3u8 =
     mode === "trailer"
       ? false
@@ -93,7 +151,7 @@ export default function Player({ servers = [], movie = null }) {
       ? Boolean(m3u8Url)
       : mode === "embed"
       ? false
-      : Boolean(m3u8Url);
+      : Boolean(m3u8Url) && !preferEmbed;
 
   const isCleanServer = String(currentServer?.server_name || "").includes("Bản Sạch");
 
@@ -102,6 +160,44 @@ export default function Player({ servers = [], movie = null }) {
     if (hudTimerRef.current) clearTimeout(hudTimerRef.current);
     hudTimerRef.current = setTimeout(() => setSeekHud(""), 800);
   }, []);
+
+  // Lazy background fetch for clean backup servers without blocking initial SSR page load
+  useEffect(() => {
+    if (!slug || hasCleanServer) return;
+    let cancelled = false;
+    const controller = new AbortController();
+
+    const params = new URLSearchParams({ slug });
+    if (movie?.name) params.set("name", movie.name);
+    if (movie?.origin_name) params.set("origin", movie.origin_name);
+    if (movie?.tmdb?.id) params.set("tmdbId", movie.tmdb.id);
+
+    setLoadingBackup(true);
+    fetch(`/api/servers?${params.toString()}`, { signal: controller.signal })
+      .then((r) => (r.ok ? r.json() : null))
+      .then((data) => {
+        if (cancelled || !Array.isArray(data?.servers) || data.servers.length === 0) {
+          return;
+        }
+        setServerList((prev) => {
+          const additions = dedupeMergeServers(prev, data.servers);
+          if (additions.length === 0) return prev;
+          const next = [...prev, ...additions];
+          const firstCleanIdx = prev.length;
+          setDiscoveredCleanIdx(firstCleanIdx);
+          return next;
+        });
+      })
+      .catch(() => {})
+      .finally(() => {
+        if (!cancelled) setLoadingBackup(false);
+      });
+
+    return () => {
+      cancelled = true;
+      controller.abort();
+    };
+  }, [slug, hasCleanServer, movie?.name, movie?.origin_name, movie?.tmdb?.id]);
 
   // Sync favorite state across components
   useEffect(() => {
@@ -141,6 +237,39 @@ export default function Player({ servers = [], movie = null }) {
   useEffect(() => {
     setActiveChunk(Math.floor(eIdx / CHUNK_SIZE));
   }, [eIdx]);
+
+  // Sync playback rate on native HLS video
+  useEffect(() => {
+    if (videoRef.current) {
+      videoRef.current.playbackRate = playbackRate;
+    }
+  }, [playbackRate, useM3u8, sIdx, eIdx]);
+
+  // Helper to seamlessly failover to the next healthy server
+  const switchToNextHealthyServer = useCallback(
+    (reason = "") => {
+      setFailedServers((prev) => ({ ...prev, [sIdx]: true }));
+      const nextIdx = validServers.findIndex(
+        (_, i) => i !== sIdx && !failedServers[i]
+      );
+      if (nextIdx !== -1) {
+        const target = validServers[nextIdx];
+        setSIdx(nextIdx);
+        setMode("auto");
+        setResumeTime(0);
+        setResumedBanner(0);
+        if (eIdx >= (target.server_data?.length || 0)) {
+          setEIdx(0);
+        }
+        showToast(
+          reason || `Đã tự chuyển sang nguồn ${target.server_name}`
+        );
+        return true;
+      }
+      return false;
+    },
+    [sIdx, validServers, failedServers, eIdx]
+  );
 
   // Record active episode into progress & watch history
   useEffect(() => {
@@ -197,12 +326,29 @@ export default function Player({ servers = [], movie = null }) {
     return () => clearTimeout(timer);
   }, [nextCountdown, eIdx, episodes.length]);
 
-  // Initialize bundled HLS.js player + resume + throttled progress save
+  // Initialize bundled HLS.js player + smart error failover + 7s stall watchdog
   useEffect(() => {
     if (!useM3u8 || !m3u8Url || !videoRef.current) return;
     const video = videoRef.current;
     let hls = null;
     let cancelled = false;
+    let ready = false;
+    let netRetries = 0;
+
+    const triggerFallback = () => {
+      if (cancelled) return;
+      if (embedUrl && !/player\.phimapi\.com/i.test(embedUrl)) {
+        setMode("embed");
+        showToast("Luồng M3U8 gián đoạn — đã chuyển sang Embed");
+        return;
+      }
+      if (embedUrl) {
+        setMode("embed");
+        showToast("Đã chuyển sang trình phát Embed ổn định");
+        return;
+      }
+      switchToNextHealthyServer("Luồng phát hiện tại lỗi — tự chuyển server khác");
+    };
 
     const persistPosition = (force = false) => {
       if (!slug || !video.currentTime || video.currentTime < 5) return;
@@ -218,11 +364,17 @@ export default function Player({ servers = [], movie = null }) {
     };
 
     const handleLoaded = () => {
+      ready = true;
+      video.playbackRate = playbackRate;
       if (resumeTime > 10 && video.duration && resumeTime < video.duration - 15) {
         video.currentTime = resumeTime;
         setResumedBanner(resumeTime);
         setResumeTime(0);
       }
+    };
+
+    const handleCanPlay = () => {
+      ready = true;
     };
 
     const handleTimeUpdate = () => persistPosition(false);
@@ -235,13 +387,22 @@ export default function Player({ servers = [], movie = null }) {
       }
     };
 
+    // Watchdog: if HLS fails to become ready within 7 seconds, automatically fall back
+    const watchdog = setTimeout(() => {
+      if (!ready && !cancelled) {
+        triggerFallback();
+      }
+    }, 7000);
+
     video.addEventListener("loadedmetadata", handleLoaded);
+    video.addEventListener("canplay", handleCanPlay);
     video.addEventListener("timeupdate", handleTimeUpdate);
     video.addEventListener("pause", handlePause);
     video.addEventListener("ended", handleEnded);
 
     if (video.canPlayType("application/vnd.apple.mpegurl")) {
       video.src = m3u8Url;
+      video.onerror = () => triggerFallback();
     } else {
       import("hls.js")
         .then(({ default: Hls }) => {
@@ -250,46 +411,72 @@ export default function Player({ servers = [], movie = null }) {
             hls = new Hls({
               maxBufferLength: 30,
               maxMaxBufferLength: 60,
-              enableWorker: true
+              enableWorker: true,
+              manifestLoadingMaxRetry: 1,
+              levelLoadingMaxRetry: 1
             });
             hls.loadSource(m3u8Url);
             hls.attachMedia(video);
             hls.on(Hls.Events.ERROR, (_, data) => {
-              if (data?.fatal) {
-                if (data.type === Hls.ErrorTypes.NETWORK_ERROR) {
-                  hls.startLoad();
-                } else if (data.type === Hls.ErrorTypes.MEDIA_ERROR) {
-                  hls.recoverMediaError();
-                } else if (embedUrl) {
-                  setMode("embed");
-                }
+              if (!data?.fatal) return;
+              const statusCode = data?.response?.code || 0;
+              // Never retry 403/404/410 dead manifests — failover immediately
+              if (statusCode === 404 || statusCode === 403 || statusCode === 410) {
+                hls?.destroy();
+                triggerFallback();
+                return;
+              }
+              if (data.type === Hls.ErrorTypes.NETWORK_ERROR && netRetries < 1) {
+                netRetries += 1;
+                hls.startLoad();
+              } else if (data.type === Hls.ErrorTypes.MEDIA_ERROR && netRetries < 1) {
+                netRetries += 1;
+                hls.recoverMediaError();
+              } else {
+                hls?.destroy();
+                triggerFallback();
               }
             });
-          } else if (embedUrl) {
-            setMode("embed");
+          } else {
+            triggerFallback();
           }
         })
         .catch(() => {
-          if (!cancelled && embedUrl) setMode("embed");
+          if (!cancelled) triggerFallback();
         });
     }
 
     return () => {
       cancelled = true;
+      clearTimeout(watchdog);
       persistPosition(true);
       video.removeEventListener("loadedmetadata", handleLoaded);
+      video.removeEventListener("canplay", handleCanPlay);
       video.removeEventListener("timeupdate", handleTimeUpdate);
       video.removeEventListener("pause", handlePause);
       video.removeEventListener("ended", handleEnded);
+      video.onerror = null;
       if (hls) hls.destroy();
     };
-  }, [useM3u8, m3u8Url, embedUrl, autoNext, eIdx, sIdx, episodes.length, resumeTime, slug]);
+  }, [
+    useM3u8,
+    m3u8Url,
+    embedUrl,
+    autoNext,
+    eIdx,
+    sIdx,
+    episodes.length,
+    resumeTime,
+    slug,
+    playbackRate,
+    switchToNextHealthyServer
+  ]);
 
   // PC Keyboard shortcuts
   useEffect(() => {
     const onKeyDown = (e) => {
       const tag = e.target?.tagName?.toLowerCase();
-      if (tag === "input" || tag === "textarea" || e.metaKey || e.ctrlKey || e.altKey) {
+      if (tag === "input" || tag === "textarea" || tag === "select" || e.metaKey || e.ctrlKey || e.altKey) {
         return;
       }
       const key = e.key.toLowerCase();
@@ -373,10 +560,31 @@ export default function Player({ servers = [], movie = null }) {
     setEIdx(idx);
   };
 
+  const selectServer = (idx) => {
+    const target = validServers[idx];
+    if (!target) return;
+    setSIdx(idx);
+    setMode("auto");
+    setResumeTime(0);
+    setResumedBanner(0);
+    setDiscoveredCleanIdx(null);
+    if (eIdx >= (target.server_data?.length || 0)) {
+      setEIdx(0);
+    }
+  };
+
+  const cycleSpeed = () => {
+    const next = SPEEDS[(SPEEDS.indexOf(playbackRate) + 1) % SPEEDS.length];
+    setPlaybackRate(next);
+    flashHud(`Tốc độ ${next}x`);
+  };
+
   if (!validServers.length || !currentEp) {
     return (
       <div className="notice">
-        Phim hiện chưa có tập phát. Vui lòng quay lại sau ít phút.
+        {loadingBackup
+          ? "Đang tìm nguồn phát khả dụng cho phim này..."
+          : "Phim hiện chưa có tập phát. Vui lòng quay lại sau ít phút."}
       </div>
     );
   }
@@ -422,7 +630,7 @@ export default function Player({ servers = [], movie = null }) {
             <video ref={videoRef} controls playsInline preload="metadata" />
           ) : embedUrl ? (
             <iframe
-              key={embedUrl}
+              key={`${sIdx}_${eIdx}_${embedUrl}`}
               src={embedUrl}
               allowFullScreen
               referrerPolicy="no-referrer"
@@ -433,14 +641,25 @@ export default function Player({ servers = [], movie = null }) {
               style={{
                 height: "100%",
                 display: "flex",
+                flexDirection: "column",
                 alignItems: "center",
                 justifyContent: "center",
+                gap: 12,
                 color: "var(--text-2)",
                 padding: 24,
                 textAlign: "center"
               }}
             >
-              Không tìm thấy luồng phát cho tập này. Hãy thử chuyển sang Server khác bên dưới.
+              <span>Không tìm thấy luồng phát cho tập này.</span>
+              {validServers.length > 1 && (
+                <button
+                  type="button"
+                  className="btn btn--primary btn--sm"
+                  onClick={() => switchToNextHealthyServer()}
+                >
+                  Thử nguồn phát khác
+                </button>
+              )}
             </div>
           )}
 
@@ -512,6 +731,37 @@ export default function Player({ servers = [], movie = null }) {
             </>
           )}
         </div>
+
+        {/* Discovered Clean Backup Server Banner */}
+        {discoveredCleanIdx !== null &&
+          !isCleanServer &&
+          validServers[discoveredCleanIdx] && (
+            <div className="server-discover-bar">
+              <span>
+                Đã tìm thấy thêm nguồn{" "}
+                <strong style={{ color: "var(--green)" }}>
+                  {validServers[discoveredCleanIdx].server_name}
+                </strong>{" "}
+                (ít quảng cáo, ổn định hơn)
+              </span>
+              <div style={{ display: "flex", gap: 8 }}>
+                <button
+                  type="button"
+                  className="btn btn--primary btn--sm"
+                  onClick={() => selectServer(discoveredCleanIdx)}
+                >
+                  Chuyển ngay
+                </button>
+                <button
+                  type="button"
+                  className="btn btn--ghost btn--sm"
+                  onClick={() => setDiscoveredCleanIdx(null)}
+                >
+                  Giữ nguyên
+                </button>
+              </div>
+            </div>
+          )}
 
         {/* Resume Notice Bar */}
         {resumedBanner > 0 && (
@@ -600,6 +850,20 @@ export default function Player({ servers = [], movie = null }) {
           </div>
 
           <div className="player-toolbar__group">
+            {validServers.length > 1 && (
+              <button
+                type="button"
+                className="tool-btn"
+                onClick={() =>
+                  switchToNextHealthyServer("Đang chuyển sang nguồn dự phòng khác...")
+                }
+                title="Nếu phim bị lag hoặc không tải được, nhấn để đổi server ngay"
+              >
+                <ServerIcon size={15} />
+                <span>Lỗi? Đổi nguồn</span>
+              </button>
+            )}
+
             {trailerEmbed && (
               <button
                 type="button"
@@ -628,6 +892,17 @@ export default function Player({ servers = [], movie = null }) {
               >
                 <ServerIcon size={15} />
                 <span>Luồng: {useM3u8 ? "M3U8" : "Embed"}</span>
+              </button>
+            )}
+
+            {useM3u8 && (
+              <button
+                type="button"
+                className="tool-btn"
+                onClick={cycleSpeed}
+                title="Đổi tốc độ phát"
+              >
+                <span>{playbackRate}x</span>
               </button>
             )}
 
@@ -664,36 +939,43 @@ export default function Player({ servers = [], movie = null }) {
 
       {/* Server & Episode Selector Panel */}
       <div className="ep-panel">
-        {validServers.length > 1 && (
+        {(validServers.length > 1 || loadingBackup) && (
           <>
             <div className="ep-panel__row" style={{ marginBottom: 10 }}>
               <h2 className="ep-panel__title">
                 <ServerIcon size={16} />
                 <span>Nguồn phát ({validServers.length} server)</span>
               </h2>
-              <span style={{ fontSize: 12.5, color: "var(--text-2)" }}>
-                Ưu tiên <strong style={{ color: "var(--green)" }}>Bản Sạch</strong> ít quảng cáo
-              </span>
+              {loadingBackup ? (
+                <span className="server-loading-pill">
+                  <span className="server-pulse" aria-hidden="true" />
+                  Đang tìm thêm nguồn Bản Sạch...
+                </span>
+              ) : (
+                <span style={{ fontSize: 12.5, color: "var(--text-2)" }}>
+                  Ưu tiên <strong style={{ color: "var(--green)" }}>Bản Sạch</strong> · Lỗi có thể bấm <strong>Đổi nguồn</strong>
+                </span>
+              )}
             </div>
 
             <div className="server-tabs">
               {validServers.map((sv, i) => {
                 const clean = String(sv.server_name || "").includes("Bản Sạch");
+                const isFailed = Boolean(failedServers[i]);
                 return (
                   <button
-                    key={i}
+                    key={`${sv.server_name}-${i}`}
                     type="button"
-                    className={`server-tab ${i === sIdx ? "server-tab--active" : ""}`}
-                    onClick={() => {
-                      setSIdx(i);
-                      setResumeTime(0);
-                      setResumedBanner(0);
-                      if (eIdx >= (sv.server_data?.length || 0)) {
-                        setEIdx(0);
-                      }
-                    }}
+                    className={`server-tab ${
+                      i === sIdx ? "server-tab--active" : ""
+                    } ${isFailed ? "server-tab--failed" : ""}`}
+                    onClick={() => selectServer(i)}
                   >
-                    {clean && <span className="server-dot" aria-hidden="true" />}
+                    {isFailed ? (
+                      <span className="server-dot server-dot--err" aria-hidden="true" />
+                    ) : clean ? (
+                      <span className="server-dot" aria-hidden="true" />
+                    ) : null}
                     <span>{sv.server_name || `Server #${i + 1}`}</span>
                   </button>
                 );

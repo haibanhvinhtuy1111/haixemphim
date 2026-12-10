@@ -3,7 +3,7 @@ import FavoriteButton from "../../../components/FavoriteButton";
 import { ChevronRightIcon, StarIcon } from "../../../components/Icons";
 import MovieRow from "../../../components/MovieRow";
 import Player from "../../../components/Player";
-import { getList, getMovie, img } from "../../../lib/api";
+import { getList, getMovieBrief, getMovieFast, img } from "../../../lib/api";
 
 export const dynamic = "force-dynamic";
 
@@ -14,9 +14,9 @@ const strip = (s) => str(s).replace(/<[^>]+>/g, "").trim();
 
 export async function generateMetadata({ params }) {
   const { slug } = await params;
-  const data = await getMovie(slug);
-  const name = str(data?.movie?.name) || "Xem phim";
-  const desc = strip(data?.movie?.content).slice(0, 155);
+  const movie = await getMovieBrief(slug);
+  const name = str(movie?.name) || "Xem phim";
+  const desc = strip(movie?.content).slice(0, 155);
   return {
     title: name,
     description: desc || `Xem phim ${name} chất lượng cao trên HAIXEMPHIM`
@@ -25,7 +25,7 @@ export async function generateMetadata({ params }) {
 
 export default async function MoviePage({ params }) {
   const { slug } = await params;
-  const data = await getMovie(slug);
+  const data = await getMovieFast(slug);
 
   if (!data) {
     return (
@@ -50,7 +50,7 @@ export default async function MoviePage({ params }) {
     );
   }
 
-  const { movie: m, episodes } = data;
+  const { movie: m, episodes, hasCleanServer } = data;
   const backdrop = img(m.poster_url) || img(m.thumb_url);
   const poster = img(m.thumb_url) || img(m.poster_url);
 
@@ -116,7 +116,11 @@ export default async function MoviePage({ params }) {
           <span className="breadcrumb__cur">{name}</span>
         </nav>
 
-        <Player servers={episodes} movie={{ ...m, slug }} />
+        <Player
+          servers={episodes}
+          movie={{ ...m, slug }}
+          hasCleanServer={Boolean(hasCleanServer)}
+        />
 
         <section className="movie-info" id="thong-tin">
           <div className="movie-info__poster">
