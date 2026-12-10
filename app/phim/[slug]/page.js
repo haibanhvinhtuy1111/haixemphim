@@ -1,6 +1,9 @@
+import Link from "next/link";
+import FavoriteButton from "../../../components/FavoriteButton";
+import { ChevronRightIcon, StarIcon } from "../../../components/Icons";
+import MovieRow from "../../../components/MovieRow";
 import Player from "../../../components/Player";
-import MovieCard from "../../../components/MovieCard";
-import { getMovie, getList, img } from "../../../lib/api";
+import { getList, getMovie, img } from "../../../lib/api";
 
 export const dynamic = "force-dynamic";
 
@@ -12,7 +15,12 @@ const strip = (s) => str(s).replace(/<[^>]+>/g, "").trim();
 export async function generateMetadata({ params }) {
   const { slug } = await params;
   const data = await getMovie(slug);
-  return { title: str(data?.movie?.name) || "Phim" };
+  const name = str(data?.movie?.name) || "Xem phim";
+  const desc = strip(data?.movie?.content).slice(0, 155);
+  return {
+    title: name,
+    description: desc || `Xem phim ${name} chất lượng cao trên HAIXEMPHIM`
+  };
 }
 
 export default async function MoviePage({ params }) {
@@ -21,30 +29,36 @@ export default async function MoviePage({ params }) {
 
   if (!data) {
     return (
-      <main className="wrap" style={{ paddingBottom: 100 }}>
-        <h1>Không tải được phim</h1>
-        <div className="notice">
+      <main className="container page-offset">
+        <h1 className="page-title">Không tải được phim</h1>
+        <div className="notice" style={{ marginTop: 16 }}>
           Không lấy được dữ liệu cho “{String(slug)}”. Mở{" "}
-          <a href={`/api/debug?path=/phim/${encodeURIComponent(String(slug))}`}>
+          <a
+            href={`/api/debug?path=/phim/${encodeURIComponent(String(slug))}`}
+            style={{ textDecoration: "underline", color: "#fff" }}
+          >
             trang kiểm tra API
           </a>{" "}
           để xem nguồn trả về gì.
+        </div>
+        <div style={{ marginTop: 18 }}>
+          <Link href="/" className="btn btn--primary">
+            ← Quay lại trang chủ
+          </Link>
         </div>
       </main>
     );
   }
 
   const { movie: m, episodes } = data;
-  const pic = img(m.poster_url) || img(m.thumb_url);
+  const backdrop = img(m.poster_url) || img(m.thumb_url);
+  const poster = img(m.thumb_url) || img(m.poster_url);
 
-  const categories = Array.isArray(m.category) ? m.category : [];
-  const countries = Array.isArray(m.country) ? m.country : [];
-  const tags = [...categories, ...countries]
-    .map((c) => str(c?.name))
-    .filter(Boolean);
+  const categories = Array.isArray(m.category) ? m.category.filter((c) => str(c?.name)) : [];
+  const countries = Array.isArray(m.country) ? m.country.filter((c) => str(c?.name)) : [];
 
   const actors = Array.isArray(m.actor)
-    ? m.actor.map((a) => str(a)).filter(Boolean).slice(0, 8)
+    ? m.actor.map((a) => str(a)).filter(Boolean).slice(0, 10)
     : [];
   const directors = Array.isArray(m.director)
     ? m.director.map((d) => str(d)).filter(Boolean)
@@ -57,74 +71,153 @@ export default async function MoviePage({ params }) {
   const lang = str(m.lang);
   const epCurrent = str(m.episode_current);
   const duration = str(m.time);
-  const vote = str(m.tmdb?.vote_average);
-  const content = strip(m.content) || "Chưa có mô tả.";
+  const voteNum = Number(m.tmdb?.vote_average);
+  const vote = voteNum > 0 ? voteNum.toFixed(1) : "";
+  const content = strip(m.content) || "Chưa có mô tả chi tiết cho phim này.";
 
-  // Lấy danh sách phim đề xuất cùng phân loại
   const listType =
     m.type === "series"
       ? "phim-bo"
       : m.type === "hoathinh"
       ? "hoat-hinh"
+      : m.type === "single"
+      ? "phim-le"
       : "phim-moi-cap-nhat";
+
+  const typeLabel =
+    listType === "phim-bo"
+      ? "Phim bộ"
+      : listType === "hoat-hinh"
+      ? "Hoạt hình"
+      : listType === "phim-le"
+      ? "Phim lẻ"
+      : "Mới cập nhật";
+
   const relatedData = await getList(listType, 1);
   const related = (relatedData?.items || [])
     .filter((it) => it?.slug && it.slug !== slug)
-    .slice(0, 8);
+    .slice(0, 12);
 
   return (
-    <main className="wrap" style={{ paddingBottom: 100 }}>
-      <Player servers={episodes} movie={{ ...m, slug }} />
+    <div className="watch-shell">
+      {backdrop && (
+        <div className="watch-ambient" aria-hidden="true">
+          <img src={backdrop} alt="" className="watch-ambient__img" />
+          <div className="watch-ambient__fade" />
+        </div>
+      )}
 
-      <div className="card detail" style={{ marginTop: 24 }}>
-        <div className="pic">{pic && <img src={pic} alt={name} />}</div>
-        <div>
-          <h1>{name}</h1>
-          <p className="sub">
-            {originName}
-            {year ? ` · ${year}` : ""}
-            {quality ? ` · ${quality}` : ""}
-            {lang ? ` · ${lang}` : ""}
-            {epCurrent ? ` · ${epCurrent}` : ""}
-            {duration ? ` · ${duration.includes("phút") ? duration : `${duration} phút`}` : ""}
-            {vote && vote !== "0" && vote !== "0.0" ? ` · ⭐ ${vote}` : ""}
-          </p>
+      <main className="container watch-main">
+        <nav className="breadcrumb" aria-label="Đường dẫn">
+          <Link href="/">Trang chủ</Link>
+          <ChevronRightIcon size={14} />
+          <Link href={`/?type=${encodeURIComponent(listType)}`}>{typeLabel}</Link>
+          <ChevronRightIcon size={14} />
+          <span className="breadcrumb__cur">{name}</span>
+        </nav>
 
-          <div className="chips" style={{ marginTop: 0, marginBottom: 12 }}>
-            {tags.map((c, idx) => (
-              <span key={`${c}-${idx}`} className="chip">
-                {c}
-              </span>
-            ))}
+        <Player servers={episodes} movie={{ ...m, slug }} />
+
+        <section className="movie-info" id="thong-tin">
+          <div className="movie-info__poster">
+            {poster && <img src={poster} alt={name} />}
           </div>
 
-          <p style={{ lineHeight: 1.6 }}>{content}</p>
+          <div>
+            <div className="movie-info__head">
+              <div>
+                <h1 className="movie-info__title">{name}</h1>
+                {originName && originName !== name && (
+                  <p className="movie-info__origin">{originName}</p>
+                )}
+              </div>
+              <FavoriteButton movie={{ ...m, slug }} variant="ghost" size="sm" />
+            </div>
 
-          {directors.length > 0 && (
-            <p style={{ fontSize: 14, opacity: 0.85, marginTop: 10 }}>
-              <b>Đạo diễn:</b> {directors.join(", ")}
-            </p>
-          )}
+            <div className="movie-info__facts">
+              {vote && (
+                <span className="fact-pill fact-pill--gold">
+                  <StarIcon size={12} />
+                  {vote} TMDB
+                </span>
+              )}
+              {quality && (
+                <span className="fact-pill fact-pill--brand">{quality}</span>
+              )}
+              {epCurrent && <span className="fact-pill">{epCurrent}</span>}
+              {lang && <span className="fact-pill">{lang}</span>}
+              {year && <span className="fact-pill">{year}</span>}
+              {duration && (
+                <span className="fact-pill">
+                  {duration.includes("phút") ? duration : `${duration} phút`}
+                </span>
+              )}
+            </div>
 
-          {actors.length > 0 && (
-            <p style={{ fontSize: 14, opacity: 0.85, marginTop: 6 }}>
-              <b>Diễn viên:</b> {actors.join(", ")}
-            </p>
-          )}
-        </div>
-      </div>
+            {(categories.length > 0 || countries.length > 0) && (
+              <div className="movie-info__tags">
+                {categories.map((c, idx) =>
+                  c.slug ? (
+                    <Link
+                      key={`cat-${c.slug}-${idx}`}
+                      href={`/?genre=${encodeURIComponent(c.slug)}`}
+                      className="pill-link"
+                    >
+                      {c.name}
+                    </Link>
+                  ) : (
+                    <span key={`cat-${c.name}-${idx}`} className="pill-link">
+                      {c.name}
+                    </span>
+                  )
+                )}
+                {countries.map((c, idx) =>
+                  c.slug ? (
+                    <Link
+                      key={`ctry-${c.slug}-${idx}`}
+                      href={`/?country=${encodeURIComponent(c.slug)}`}
+                      className="pill-link"
+                    >
+                      {c.name}
+                    </Link>
+                  ) : (
+                    <span key={`ctry-${c.name}-${idx}`} className="pill-link">
+                      {c.name}
+                    </span>
+                  )
+                )}
+              </div>
+            )}
 
-      {/* Mục Phim đề xuất */}
-      {related.length > 0 && (
-        <section style={{ marginTop: 32 }}>
-          <h2 style={{ fontSize: 20, marginBottom: 16 }}>Phim đề xuất cho bạn</h2>
-          <div className="grid">
-            {related.map((item, i) => (
-              <MovieCard key={item.slug || i} item={item} />
-            ))}
+            <p className="movie-info__desc">{content}</p>
+
+            {(directors.length > 0 || actors.length > 0) && (
+              <div className="movie-info__credits">
+                {directors.length > 0 && (
+                  <div>
+                    <strong>Đạo diễn:</strong> {directors.join(", ")}
+                  </div>
+                )}
+                {actors.length > 0 && (
+                  <div>
+                    <strong>Diễn viên:</strong> {actors.join(", ")}
+                  </div>
+                )}
+              </div>
+            )}
           </div>
         </section>
-      )}
-    </main>
+
+        {related.length > 0 && (
+          <div style={{ marginTop: 36 }}>
+            <MovieRow
+              title="Phim tương tự dành cho bạn"
+              href={`/?type=${encodeURIComponent(listType)}`}
+              items={related}
+            />
+          </div>
+        )}
+      </main>
+    </div>
   );
 }

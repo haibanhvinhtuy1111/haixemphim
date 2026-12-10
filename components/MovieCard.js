@@ -1,124 +1,128 @@
+"use client";
+import { useEffect, useState } from "react";
 import Link from "next/link";
 import { img } from "../lib/api";
+import { isFavorite, STORAGE_EVENT, toggleFavorite } from "../lib/storage";
+import { HeartIcon, PlayIcon, StarIcon } from "./Icons";
+import { showToast } from "./Toast";
 
 const str = (v) =>
   typeof v === "string" || typeof v === "number" ? String(v).trim() : "";
 
 export default function MovieCard(props) {
-  try {
-    const m =
-      props?.item || props?.movie || props?.m || props?.data || props || {};
-    if (!m || typeof m !== "object") return null;
+  const m =
+    props?.item || props?.movie || props?.m || props?.data || props || {};
+  const slug = str(m?.slug);
+  const name = str(m?.name) || "Đang cập nhật";
 
-    const slug = str(m.slug);
-    const name = str(m.name) || "Đang cập nhật";
-    if (!slug) return null;
+  const originName = str(m?.origin_name || m?.original_name);
+  const year = str(m?.year);
+  const quality = str(m?.quality);
+  const epCurrent = str(m?.episode_current);
+  const voteNum = Number(m?.tmdb?.vote_average);
+  const vote = voteNum > 0 ? voteNum.toFixed(1) : "";
 
-    const originName = str(m.origin_name || m.original_name);
-    const year = str(m.year);
-    const quality = str(m.quality);
-    const epCurrent = str(m.episode_current);
-    const pic = img(m.thumb_url) || img(m.poster_url);
+  const primaryPic = img(m?.thumb_url) || img(m?.poster_url);
+  const fallbackPic = img(m?.poster_url) || img(m?.thumb_url);
 
-    return (
-      <Link
-        href={`/phim/${encodeURIComponent(slug)}`}
-        className="card"
-        style={{
-          display: "flex",
-          flexDirection: "column",
-          overflow: "hidden",
-          borderRadius: 14,
-          textDecoration: "none",
-          color: "inherit",
-          height: "100%",
-          minWidth: 0
-        }}
-      >
-        <div
-          className="pic"
-          style={{
-            position: "relative",
-            width: "100%",
-            aspectRatio: "2 / 3",
-            overflow: "hidden",
-            background: "#1c222b",
-            borderRadius: 10,
-            flexShrink: 0
-          }}
-        >
-          {pic ? (
-            <img
-              src={pic}
-              alt={name}
-              loading="lazy"
-              style={{
-                width: "100%",
-                height: "100%",
-                objectFit: "cover",
-                objectPosition: "center",
-                display: "block"
-              }}
-            />
-          ) : null}
+  const [imgSrc, setImgSrc] = useState(primaryPic);
+  const [saved, setSaved] = useState(false);
 
-          {(epCurrent || quality) && (
-            <span
-              style={{
-                position: "absolute",
-                top: 8,
-                left: 8,
-                background: "rgba(0, 0, 0, 0.78)",
-                color: "#fff",
-                fontSize: 11,
-                fontWeight: 600,
-                padding: "3px 8px",
-                borderRadius: 6,
-                zIndex: 2,
-                maxWidth: "88%",
-                whiteSpace: "nowrap",
-                overflow: "hidden",
-                textOverflow: "ellipsis"
-              }}
-            >
-              {[epCurrent, quality].filter(Boolean).join(" · ")}
-            </span>
-          )}
-        </div>
+  useEffect(() => {
+    setImgSrc(primaryPic);
+  }, [primaryPic]);
 
-        <div style={{ padding: "10px 4px 4px", minWidth: 0 }}>
-          <h3
-            style={{
-              fontSize: 15,
-              fontWeight: 700,
-              margin: "0 0 4px",
-              lineHeight: 1.35,
-              display: "-webkit-box",
-              WebkitLineClamp: 2,
-              WebkitBoxOrient: "vertical",
-              overflow: "hidden"
-            }}
-          >
-            {name}
-          </h3>
-          <p
-            className="sub"
-            style={{
-              fontSize: 12,
-              margin: 0,
-              opacity: 0.75,
-              whiteSpace: "nowrap",
-              overflow: "hidden",
-              textOverflow: "ellipsis"
-            }}
-          >
-            {originName}
-            {year ? ` · ${year}` : ""}
-          </p>
-        </div>
-      </Link>
+  useEffect(() => {
+    if (!slug) return;
+    const sync = () => setSaved(isFavorite(slug));
+    sync();
+    window.addEventListener(STORAGE_EVENT, sync);
+    return () => window.removeEventListener(STORAGE_EVENT, sync);
+  }, [slug]);
+
+  if (!m || typeof m !== "object" || !slug) return null;
+
+  const handleFavClick = (e) => {
+    e.preventDefault();
+    e.stopPropagation();
+    const nowSaved = toggleFavorite(m);
+    setSaved(nowSaved);
+    showToast(
+      nowSaved
+        ? `Đã lưu "${name}" vào Danh sách của tôi`
+        : `Đã bỏ lưu "${name}"`
     );
-  } catch {
-    return null;
-  }
+  };
+
+  return (
+    <Link
+      href={`/phim/${encodeURIComponent(slug)}`}
+      className="mcard"
+      aria-label={name}
+    >
+      <div className="mcard__poster">
+        {imgSrc ? (
+          <img
+            src={imgSrc}
+            alt={name}
+            loading="lazy"
+            decoding="async"
+            className="mcard__img"
+            onError={() => {
+              if (fallbackPic && imgSrc !== fallbackPic) {
+                setImgSrc(fallbackPic);
+              }
+            }}
+          />
+        ) : null}
+
+        <div className="mcard__scrim" />
+
+        {(epCurrent || quality) && (
+          <div className="mcard__badges">
+            {epCurrent && <span className="mcard__badge">{epCurrent}</span>}
+            {quality && (
+              <span className="mcard__badge mcard__badge--quality">
+                {quality}
+              </span>
+            )}
+          </div>
+        )}
+
+        <button
+          type="button"
+          className={`mcard__fav ${saved ? "mcard__fav--saved" : ""}`}
+          onClick={handleFavClick}
+          aria-label={saved ? "Bỏ lưu phim" : "Lưu vào danh sách"}
+          title={saved ? "Bỏ lưu" : "Lưu vào danh sách"}
+        >
+          <HeartIcon size={14} filled={saved} />
+        </button>
+
+        {vote && (
+          <span className="mcard__rating">
+            <StarIcon size={11} />
+            {vote}
+          </span>
+        )}
+
+        <div className="mcard__play" aria-hidden="true">
+          <span className="mcard__play-ring">
+            <PlayIcon size={20} />
+          </span>
+        </div>
+      </div>
+
+      <div className="mcard__body">
+        <h3 className="mcard__title">{name}</h3>
+        {(originName || year) && (
+          <p className="mcard__sub">
+            {originName}
+            {originName && year ? " · " : ""}
+            {year}
+          </p>
+        )}
+      </div>
+    </Link>
+  );
 }

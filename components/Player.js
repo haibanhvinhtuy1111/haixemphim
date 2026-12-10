@@ -1,5 +1,29 @@
 "use client";
-import { useState, useEffect, useRef } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import {
+  formatClock,
+  getProgress,
+  isFavorite,
+  saveHistoryItem,
+  saveProgress,
+  STORAGE_EVENT,
+  toggleFavorite
+} from "../lib/storage";
+import {
+  FilmIcon,
+  HeartIcon,
+  KeyboardIcon,
+  MoonIcon,
+  PlayIcon,
+  RepeatIcon,
+  ServerIcon,
+  ShareIcon,
+  ShieldIcon,
+  SkipBackIcon,
+  SkipForwardIcon,
+  SunIcon
+} from "./Icons";
+import { showToast } from "./Toast";
 
 function pickM3u8(ep) {
   if (!ep || typeof ep !== "object") return "";
@@ -15,14 +39,22 @@ function pickEmbed(ep) {
 
 function getYoutubeEmbed(url) {
   if (!url || typeof url !== "string") return "";
-  const m = url.match(/(?:youtube\.com\/watch\?v=|youtu\.be\/|youtube\.com\/embed\/)([a-zA-Z0-9_-]{6,})/);
+  const m = url.match(
+    /(?:youtube\.com\/watch\?v=|youtu\.be\/|youtube\.com\/embed\/)([a-zA-Z0-9_-]{6,})/
+  );
   return m ? `https://www.youtube.com/embed/${m[1]}?autoplay=1` : "";
 }
 
+const CHUNK_SIZE = 40;
+
 export default function Player({ servers = [], movie = null }) {
-  const validServers = Array.isArray(servers)
-    ? servers.filter((s) => Array.isArray(s?.server_data) && s.server_data.length > 0)
-    : [];
+  const validServers = useMemo(
+    () =>
+      Array.isArray(servers)
+        ? servers.filter((s) => Array.isArray(s?.server_data) && s.server_data.length > 0)
+        : [],
+    [servers]
+  );
 
   const [sIdx, setSIdx] = useState(0);
   const [eIdx, setEIdx] = useState(0);
@@ -31,20 +63,24 @@ export default function Player({ servers = [], movie = null }) {
   const [lightsOff, setLightsOff] = useState(false);
   const [autoNext, setAutoNext] = useState(true);
   const [epSearch, setEpSearch] = useState("");
+  const [activeChunk, setActiveChunk] = useState(0);
   const [watchedEps, setWatchedEps] = useState([]);
   const [isFav, setIsFav] = useState(false);
   const [resumeTime, setResumeTime] = useState(0);
+  const [resumedBanner, setResumedBanner] = useState(0);
+  const [nextCountdown, setNextCountdown] = useState(null);
+  const [seekHud, setSeekHud] = useState("");
+  const [showShortcuts, setShowShortcuts] = useState(false);
 
   const videoRef = useRef(null);
-  const storageKey = movie?.slug
-    ? `hx_progress_${movie.slug}`
-    : typeof window !== "undefined"
-    ? `hx_progress_${window.location.pathname}`
-    : "hx_progress_default";
+  const lastSaveRef = useRef(0);
+  const hudTimerRef = useRef(null);
+  const slug = movie?.slug || "";
 
   const currentServer = validServers[sIdx] || validServers[0];
   const episodes = currentServer?.server_data || [];
   const currentEp = episodes[eIdx] || episodes[0] || null;
+  const nextEp = eIdx + 1 < episodes.length ? episodes[eIdx + 1] : null;
 
   const m3u8Url = pickM3u8(currentEp);
   const embedUrl = pickEmbed(currentEp);
@@ -61,254 +97,386 @@ export default function Player({ servers = [], movie = null }) {
 
   const isCleanServer = String(currentServer?.server_name || "").includes("Bản Sạch");
 
-  // Khôi phục tập đang xem dở và trạng thái Yêu thích từ localStorage
+  const flashHud = useCallback((label) => {
+    setSeekHud(label);
+    if (hudTimerRef.current) clearTimeout(hudTimerRef.current);
+    hudTimerRef.current = setTimeout(() => setSeekHud(""), 800);
+  }, []);
+
+  // Sync favorite state across components
   useEffect(() => {
-    try {
-      const saved = JSON.parse(localStorage.getItem(storageKey) || "null");
-      if (saved) {
-        if (
-          typeof saved.sIdx === "number" &&
-          saved.sIdx >= 0 &&
-          saved.sIdx < validServers.length
-        ) {
-          setSIdx(saved.sIdx);
-        }
-        if (typeof saved.eIdx === "number" && saved.eIdx >= 0) {
-          setEIdx(saved.eIdx);
-        }
-        if (Array.isArray(saved.watched)) {
-          setWatchedEps(saved.watched);
-        }
-        if (typeof saved.time === "number" && saved.time > 10) {
-          setResumeTime(saved.time);
-        }
-      }
+    if (!slug) return;
+    const syncFav = () => setIsFav(isFavorite(slug));
+    syncFav();
+    window.addEventListener(STORAGE_EVENT, syncFav);
+    return () => window.removeEventListener(STORAGE_EVENT, syncFav);
+  }, [slug]);
 
-      if (movie?.slug) {
-        const favs = JSON.parse(localStorage.getItem("hx_favorites") || "[]");
-        setIsFav(favs.some((f) => f.slug === movie.slug));
-      }
-    } catch {}
-  }, [storageKey, movie?.slug]);
+  // Restore saved progress on movie mount
+  useEffect(() => {
+    if (!slug) return;
+    const saved = getProgress(slug);
+    if (!saved) return;
 
-  // Lưu lịch sử tập đang xem
+    if (
+      typeof saved.sIdx === "number" &&
+      saved.sIdx >= 0 &&
+      saved.sIdx < validServers.length
+    ) {
+      setSIdx(saved.sIdx);
+    }
+    if (typeof saved.eIdx === "number" && saved.eIdx >= 0) {
+      setEIdx(saved.eIdx);
+      setActiveChunk(Math.floor(saved.eIdx / CHUNK_SIZE));
+    }
+    if (Array.isArray(saved.watched)) {
+      setWatchedEps(saved.watched);
+    }
+    if (typeof saved.time === "number" && saved.time > 10) {
+      setResumeTime(saved.time);
+    }
+  }, [slug, validServers.length]);
+
+  // Keep active chunk aligned with selected episode
+  useEffect(() => {
+    setActiveChunk(Math.floor(eIdx / CHUNK_SIZE));
+  }, [eIdx]);
+
+  // Record active episode into progress & watch history
   useEffect(() => {
     if (!currentEp) return;
+    setNextCountdown(null);
     setMode((prev) => (prev === "trailer" ? "auto" : prev));
     setHideBurnIn(!isCleanServer);
 
-    try {
-      const epKey = `${sIdx}_${eIdx}`;
-      const nextWatched = Array.from(new Set([...watchedEps, epKey]));
-      setWatchedEps(nextWatched);
+    const epKey = `${sIdx}_${eIdx}`;
+    const epName = currentEp.name || `Tập ${eIdx + 1}`;
 
-      const prevSaved = JSON.parse(localStorage.getItem(storageKey) || "{}");
-      const isSameEp = prevSaved.sIdx === sIdx && prevSaved.eIdx === eIdx;
+    setWatchedEps((prev) => {
+      const nextWatched = prev.includes(epKey) ? prev : [...prev, epKey];
+      if (slug) {
+        const prevSaved = getProgress(slug) || {};
+        const isSameEp = prevSaved.sIdx === sIdx && prevSaved.eIdx === eIdx;
+        const keptTime = isSameEp ? prevSaved.time || 0 : 0;
+        const keptDur = isSameEp ? prevSaved.duration || 0 : 0;
 
-      localStorage.setItem(
-        storageKey,
-        JSON.stringify({
+        saveProgress(slug, {
           sIdx,
           eIdx,
-          epName: currentEp.name || `Tập ${eIdx + 1}`,
+          epName,
           watched: nextWatched,
-          time: isSameEp ? prevSaved.time || 0 : 0,
-          updatedAt: Date.now()
-        })
-      );
+          time: keptTime,
+          duration: keptDur
+        });
 
-      if (movie?.slug) {
-        const history = JSON.parse(localStorage.getItem("hx_history") || "[]");
-        const item = {
-          slug: movie.slug,
-          name: movie.name || "",
-          origin_name: movie.origin_name || "",
-          poster_url: movie.poster_url || movie.thumb_url || "",
-          thumb_url: movie.thumb_url || movie.poster_url || "",
-          year: movie.year || "",
-          quality: movie.quality || "",
-          epName: currentEp.name || `Tập ${eIdx + 1}`,
-          updatedAt: Date.now()
-        };
-        const filtered = history.filter((h) => h.slug !== movie.slug);
-        localStorage.setItem("hx_history", JSON.stringify([item, ...filtered].slice(0, 24)));
+        saveHistoryItem(movie, {
+          epName,
+          time: keptTime,
+          duration: keptDur
+        });
       }
-    } catch {}
-  }, [sIdx, eIdx, isCleanServer]);
+      return nextWatched;
+    });
+  }, [sIdx, eIdx, isCleanServer, slug]);
 
-  // Khởi tạo trình phát HLS (.m3u8) + tự tua đến giây đang xem + tự chuyển tập
+  // Countdown tick for Netflix Auto-Next overlay
+  useEffect(() => {
+    if (nextCountdown === null) return;
+    if (nextCountdown <= 0) {
+      setNextCountdown(null);
+      if (eIdx + 1 < episodes.length) {
+        setResumeTime(0);
+        setResumedBanner(0);
+        setEIdx((p) => p + 1);
+      }
+      return;
+    }
+    const timer = setTimeout(() => {
+      setNextCountdown((c) => (c === null ? null : c - 1));
+    }, 1000);
+    return () => clearTimeout(timer);
+  }, [nextCountdown, eIdx, episodes.length]);
+
+  // Initialize bundled HLS.js player + resume + throttled progress save
   useEffect(() => {
     if (!useM3u8 || !m3u8Url || !videoRef.current) return;
     const video = videoRef.current;
-    let hls;
+    let hls = null;
+    let cancelled = false;
+
+    const persistPosition = (force = false) => {
+      if (!slug || !video.currentTime || video.currentTime < 5) return;
+      const now = Date.now();
+      if (!force && now - lastSaveRef.current < 4000) return;
+      lastSaveRef.current = now;
+
+      const t = Math.floor(video.currentTime);
+      const dur = Number.isFinite(video.duration) ? Math.floor(video.duration) : 0;
+      const epName = currentEp?.name || `Tập ${eIdx + 1}`;
+      saveProgress(slug, { time: t, duration: dur, epName, sIdx, eIdx });
+      saveHistoryItem(movie, { epName, time: t, duration: dur });
+    };
 
     const handleLoaded = () => {
       if (resumeTime > 10 && video.duration && resumeTime < video.duration - 15) {
         video.currentTime = resumeTime;
+        setResumedBanner(resumeTime);
         setResumeTime(0);
       }
     };
 
-    const handleTimeUpdate = () => {
-      if (!video.currentTime || video.currentTime < 5) return;
-      if (Math.floor(video.currentTime) % 5 === 0) {
-        try {
-          const saved = JSON.parse(localStorage.getItem(storageKey) || "{}");
-          saved.time = Math.floor(video.currentTime);
-          localStorage.setItem(storageKey, JSON.stringify(saved));
-        } catch {}
-      }
-    };
+    const handleTimeUpdate = () => persistPosition(false);
+    const handlePause = () => persistPosition(true);
 
     const handleEnded = () => {
+      persistPosition(true);
       if (autoNext && eIdx + 1 < episodes.length) {
-        setResumeTime(0);
-        setEIdx((prev) => prev + 1);
+        setNextCountdown(5);
       }
     };
 
     video.addEventListener("loadedmetadata", handleLoaded);
     video.addEventListener("timeupdate", handleTimeUpdate);
+    video.addEventListener("pause", handlePause);
     video.addEventListener("ended", handleEnded);
 
     if (video.canPlayType("application/vnd.apple.mpegurl")) {
       video.src = m3u8Url;
     } else {
-      const initHls = () => {
-        if (window.Hls && window.Hls.isSupported()) {
-          hls = new window.Hls();
-          hls.loadSource(m3u8Url);
-          hls.attachMedia(video);
-          hls.on(window.Hls.Events.ERROR, (_, data) => {
-            if (data?.fatal && embedUrl) {
-              setMode("embed");
-            }
-          });
-        }
-      };
-
-      if (window.Hls) {
-        initHls();
-      } else {
-        const script = document.createElement("script");
-        script.src = "https://cdn.jsdelivr.net/npm/hls.js@1.5.15/dist/hls.min.js";
-        script.async = true;
-        script.onload = initHls;
-        document.head.appendChild(script);
-      }
+      import("hls.js")
+        .then(({ default: Hls }) => {
+          if (cancelled || !videoRef.current) return;
+          if (Hls && Hls.isSupported()) {
+            hls = new Hls({
+              maxBufferLength: 30,
+              maxMaxBufferLength: 60,
+              enableWorker: true
+            });
+            hls.loadSource(m3u8Url);
+            hls.attachMedia(video);
+            hls.on(Hls.Events.ERROR, (_, data) => {
+              if (data?.fatal) {
+                if (data.type === Hls.ErrorTypes.NETWORK_ERROR) {
+                  hls.startLoad();
+                } else if (data.type === Hls.ErrorTypes.MEDIA_ERROR) {
+                  hls.recoverMediaError();
+                } else if (embedUrl) {
+                  setMode("embed");
+                }
+              }
+            });
+          } else if (embedUrl) {
+            setMode("embed");
+          }
+        })
+        .catch(() => {
+          if (!cancelled && embedUrl) setMode("embed");
+        });
     }
 
     return () => {
+      cancelled = true;
+      persistPosition(true);
       video.removeEventListener("loadedmetadata", handleLoaded);
       video.removeEventListener("timeupdate", handleTimeUpdate);
+      video.removeEventListener("pause", handlePause);
       video.removeEventListener("ended", handleEnded);
       if (hls) hls.destroy();
     };
-  }, [useM3u8, m3u8Url, embedUrl, autoNext, eIdx, episodes.length, resumeTime, storageKey]);
+  }, [useM3u8, m3u8Url, embedUrl, autoNext, eIdx, sIdx, episodes.length, resumeTime, slug]);
 
-  const toggleFavorite = () => {
-    if (!movie?.slug) return;
-    try {
-      const favs = JSON.parse(localStorage.getItem("hx_favorites") || "[]");
-      let next;
-      if (isFav) {
-        next = favs.filter((f) => f.slug !== movie.slug);
-        setIsFav(false);
-      } else {
-        const item = {
-          slug: movie.slug,
-          name: movie.name || "",
-          origin_name: movie.origin_name || "",
-          poster_url: movie.poster_url || movie.thumb_url || "",
-          thumb_url: movie.thumb_url || movie.poster_url || "",
-          year: movie.year || "",
-          quality: movie.quality || ""
-        };
-        next = [item, ...favs.filter((f) => f.slug !== movie.slug)].slice(0, 48);
-        setIsFav(true);
+  // PC Keyboard shortcuts
+  useEffect(() => {
+    const onKeyDown = (e) => {
+      const tag = e.target?.tagName?.toLowerCase();
+      if (tag === "input" || tag === "textarea" || e.metaKey || e.ctrlKey || e.altKey) {
+        return;
       }
-      localStorage.setItem("hx_favorites", JSON.stringify(next));
+      const key = e.key.toLowerCase();
+      const video = videoRef.current;
+
+      if (key === "l") {
+        setLightsOff((v) => !v);
+        return;
+      }
+      if (key === "n" && eIdx + 1 < episodes.length) {
+        setResumeTime(0);
+        setResumedBanner(0);
+        setEIdx((p) => p + 1);
+        showToast("Đã chuyển sang tập tiếp theo");
+        return;
+      }
+
+      if (!useM3u8 || !video) return;
+
+      if (key === " " || key === "k") {
+        e.preventDefault();
+        if (video.paused) {
+          video.play().catch(() => {});
+          flashHud("▶ Phát");
+        } else {
+          video.pause();
+          flashHud("⏸ Tạm dừng");
+        }
+      } else if (key === "arrowright") {
+        e.preventDefault();
+        video.currentTime = Math.min(video.duration || Infinity, video.currentTime + 10);
+        flashHud("+10 giây");
+      } else if (key === "arrowleft") {
+        e.preventDefault();
+        video.currentTime = Math.max(0, video.currentTime - 10);
+        flashHud("-10 giây");
+      } else if (key === "m") {
+        video.muted = !video.muted;
+        flashHud(video.muted ? "Tắt tiếng" : "Bật tiếng");
+      } else if (key === "f") {
+        if (document.fullscreenElement) {
+          document.exitFullscreen().catch(() => {});
+        } else {
+          video.requestFullscreen?.().catch(() => {});
+        }
+      }
+    };
+
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [useM3u8, eIdx, episodes.length, flashHud]);
+
+  const handleToggleFav = () => {
+    if (!movie?.slug) return;
+    const nowSaved = toggleFavorite(movie);
+    setIsFav(nowSaved);
+    showToast(
+      nowSaved
+        ? `Đã thêm "${movie.name}" vào Danh sách của tôi`
+        : `Đã xóa "${movie.name}" khỏi Danh sách`
+    );
+  };
+
+  const handleShare = async () => {
+    try {
+      const url = window.location.href;
+      if (navigator.share) {
+        await navigator.share({ title: movie?.name || "HAIXEMPHIM", url });
+      } else if (navigator.clipboard) {
+        await navigator.clipboard.writeText(url);
+        showToast("Đã sao chép liên kết phim");
+      }
     } catch {}
   };
 
+  const selectEpisode = (idx) => {
+    setMode("auto");
+    setResumeTime(0);
+    setResumedBanner(0);
+    setNextCountdown(null);
+    setEIdx(idx);
+  };
+
   if (!validServers.length || !currentEp) {
-    return <div className="notice">Phim hiện chưa có tập phát.</div>;
+    return (
+      <div className="notice">
+        Phim hiện chưa có tập phát. Vui lòng quay lại sau ít phút.
+      </div>
+    );
   }
 
-  const filteredEpisodes = episodes
+  const totalChunks = Math.ceil(episodes.length / CHUNK_SIZE);
+  const isSearchingEp = epSearch.trim().length > 0;
+
+  const visibleEpisodes = episodes
     .map((ep, idx) => ({ ep, idx }))
     .filter(({ ep, idx }) => {
-      if (!epSearch.trim()) return true;
-      const label = String(ep.name || idx + 1).toLowerCase();
-      return label.includes(epSearch.trim().toLowerCase());
+      if (isSearchingEp) {
+        const label = String(ep.name || idx + 1).toLowerCase();
+        return label.includes(epSearch.trim().toLowerCase());
+      }
+      if (totalChunks > 1) {
+        const start = activeChunk * CHUNK_SIZE;
+        return idx >= start && idx < start + CHUNK_SIZE;
+      }
+      return true;
     });
 
   return (
     <div>
-      {/* Lớp nền tối khi bật chế độ Rạp phim (Tắt đèn) */}
       {lightsOff && (
         <div
+          className="lights-backdrop"
           onClick={() => setLightsOff(false)}
-          style={{
-            position: "fixed",
-            inset: 0,
-            background: "rgba(0, 0, 0, 0.88)",
-            zIndex: 90,
-             transition: "opacity 0.25s ease"
-          }}
+          aria-label="Nhấn để bật đèn"
         />
       )}
 
-      <div
-        style={{
-          position: "relative",
-          zIndex: lightsOff ? 95 : 1
-        }}
-      >
-        {/* Khung phát video */}
-        <div
-          className="player"
-          style={{
-            position: "relative",
-            width: "100%",
-            aspectRatio: "16 / 9",
-            background: "#000",
-            borderRadius: 12,
-            overflow: "hidden",
-            boxShadow: lightsOff ? "0 0 60px rgba(0,0,0,0.9)" : "none"
-          }}
-        >
+      <div className={`player-wrapper ${lightsOff ? "player-wrapper--cinema" : ""}`}>
+        {/* 16:9 Cinema Stage */}
+        <div className="player-stage" id="cinema-player-stage">
           {mode === "trailer" && trailerEmbed ? (
             <iframe
               key={trailerEmbed}
               src={trailerEmbed}
-              style={{ width: "100%", height: "100%", border: 0 }}
               allowFullScreen
               allow="accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture"
             />
           ) : useM3u8 ? (
-            <video
-              ref={videoRef}
-              controls
-              playsInline
-              style={{ width: "100%", height: "100%", background: "#000" }}
-            />
+            <video ref={videoRef} controls playsInline preload="metadata" />
           ) : embedUrl ? (
             <iframe
               key={embedUrl}
               src={embedUrl}
-              style={{ width: "100%", height: "100%", border: 0 }}
               allowFullScreen
               referrerPolicy="no-referrer"
               allow="accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture"
             />
           ) : (
-            <div style={{ color: "#fff", padding: 24 }}>
-              Không tìm thấy link phát cho tập này.
+            <div
+              style={{
+                height: "100%",
+                display: "flex",
+                alignItems: "center",
+                justifyContent: "center",
+                color: "var(--text-2)",
+                padding: 24,
+                textAlign: "center"
+              }}
+            >
+              Không tìm thấy luồng phát cho tập này. Hãy thử chuyển sang Server khác bên dưới.
             </div>
           )}
 
-          {/* Lớp phủ che dòng chữ quảng cáo vsbet ở mép trên và logo VSmov ở góc dưới */}
+          {/* Seek / Play HUD */}
+          {seekHud && <div className="seek-hud">{seekHud}</div>}
+
+          {/* Auto-Next Countdown Overlay */}
+          {nextCountdown !== null && nextEp && (
+            <div className="next-ep-overlay">
+              <div className="next-ep-overlay__label">
+                Tự chuyển sau {nextCountdown} giây
+              </div>
+              <div className="next-ep-overlay__title">
+                Tiếp theo: {nextEp.name || `Tập ${eIdx + 2}`}
+              </div>
+              <div className="next-ep-overlay__actions">
+                <button
+                  type="button"
+                  className="btn btn--primary btn--sm"
+                  onClick={() => selectEpisode(eIdx + 1)}
+                >
+                  <PlayIcon size={14} />
+                  <span>Phát ngay</span>
+                </button>
+                <button
+                  type="button"
+                  className="btn btn--ghost btn--sm"
+                  onClick={() => setNextCountdown(null)}
+                >
+                  Hủy
+                </button>
+              </div>
+            </div>
+          )}
+
+          {/* Lớp phủ che dòng chữ quảng cáo burn-in ở mép trên & logo góc dưới */}
           {hideBurnIn && mode !== "trailer" && (
             <>
               <div
@@ -318,7 +486,8 @@ export default function Player({ servers = [], movie = null }) {
                   left: 0,
                   right: 0,
                   height: "14%",
-                  background: "linear-gradient(to bottom, rgba(0,0,0,0.92) 60%, rgba(0,0,0,0))",
+                  background:
+                    "linear-gradient(to bottom, rgba(0,0,0,0.92) 60%, rgba(0,0,0,0))",
                   backdropFilter: "blur(10px)",
                   WebkitBackdropFilter: "blur(10px)",
                   pointerEvents: "none",
@@ -344,195 +513,254 @@ export default function Player({ servers = [], movie = null }) {
           )}
         </div>
 
-        {/* Thanh điều khiển Cinema Bar */}
-        <div
-          className="chips"
-          style={{
-            marginTop: 10,
-            display: "flex",
-            flexWrap: "wrap",
-            gap: 8,
-            alignItems: "center"
-          }}
-        >
-          {episodes.length > 1 && (
-            <>
+        {/* Resume Notice Bar */}
+        {resumedBanner > 0 && (
+          <div className="player-resume-bar">
+            <span>
+              Đã tự động tiếp tục từ <strong>{formatClock(resumedBanner)}</strong> (
+              {currentEp.name || `Tập ${eIdx + 1}`})
+            </span>
+            <div style={{ display: "flex", gap: 8 }}>
               <button
                 type="button"
-                className="chip"
-                disabled={eIdx <= 0}
+                className="btn btn--ghost btn--sm"
                 onClick={() => {
-                  setResumeTime(0);
-                  setEIdx((p) => Math.max(0, p - 1));
-                }}
-                style={{
-                  cursor: eIdx > 0 ? "pointer" : "not-allowed",
-                  opacity: eIdx > 0 ? 1 : 0.45
+                  if (videoRef.current) videoRef.current.currentTime = 0;
+                  setResumedBanner(0);
                 }}
               >
-                ⏮ Tập trước
+                Xem từ đầu
               </button>
-
               <button
                 type="button"
-                className="chip"
-                disabled={eIdx >= episodes.length - 1}
-                onClick={() => {
-                  setResumeTime(0);
-                  setEIdx((p) => Math.min(episodes.length - 1, p + 1));
-                }}
-                style={{
-                  cursor: eIdx < episodes.length - 1 ? "pointer" : "not-allowed",
-                  opacity: eIdx < episodes.length - 1 ? 1 : 0.45
-                }}
+                className="btn btn--ghost btn--sm"
+                onClick={() => setResumedBanner(0)}
               >
-                ⏭ Tập tiếp
+                Đóng
               </button>
+            </div>
+          </div>
+        )}
 
+        {/* Cinema Toolbar */}
+        <div className="player-toolbar">
+          <div className="player-toolbar__group">
+            {episodes.length > 1 && (
+              <>
+                <button
+                  type="button"
+                  className="tool-btn"
+                  disabled={eIdx <= 0}
+                  onClick={() => selectEpisode(Math.max(0, eIdx - 1))}
+                >
+                  <SkipBackIcon size={15} />
+                  <span>Tập trước</span>
+                </button>
+
+                <button
+                  type="button"
+                  className="tool-btn"
+                  disabled={eIdx >= episodes.length - 1}
+                  onClick={() => selectEpisode(Math.min(episodes.length - 1, eIdx + 1))}
+                >
+                  <SkipForwardIcon size={15} />
+                  <span>Tập tiếp</span>
+                </button>
+
+                <button
+                  type="button"
+                  className={`tool-btn ${autoNext ? "tool-btn--active" : ""}`}
+                  onClick={() => setAutoNext((v) => !v)}
+                >
+                  <RepeatIcon size={15} />
+                  <span>Tự chuyển: {autoNext ? "Bật" : "Tắt"}</span>
+                </button>
+              </>
+            )}
+
+            <button
+              type="button"
+              className={`tool-btn ${lightsOff ? "tool-btn--active" : ""}`}
+              onClick={() => setLightsOff((v) => !v)}
+            >
+              {lightsOff ? <SunIcon size={15} /> : <MoonIcon size={15} />}
+              <span>{lightsOff ? "Bật đèn" : "Tắt đèn"}</span>
+            </button>
+
+            {movie?.slug && (
               <button
                 type="button"
-                className={`chip ${autoNext ? "active" : ""}`}
-                onClick={() => setAutoNext((v) => !v)}
-                style={{ cursor: "pointer" }}
+                className={`tool-btn ${isFav ? "tool-btn--active" : ""}`}
+                onClick={handleToggleFav}
               >
-                🔁 Tự chuyển tập: {autoNext ? "Bật" : "Tắt"}
+                <HeartIcon size={15} filled={isFav} />
+                <span>{isFav ? "Đã lưu" : "Lưu phim"}</span>
               </button>
-            </>
-          )}
+            )}
+          </div>
 
-          <button
-            type="button"
-            className={`chip ${lightsOff ? "active" : ""}`}
-            onClick={() => setLightsOff((v) => !v)}
-            style={{ cursor: "pointer" }}
-          >
-            💡 {lightsOff ? "Bật đèn" : "Tắt đèn"}
-          </button>
+          <div className="player-toolbar__group">
+            {trailerEmbed && (
+              <button
+                type="button"
+                className={`tool-btn ${mode === "trailer" ? "tool-btn--active" : ""}`}
+                onClick={() => setMode((m) => (m === "trailer" ? "auto" : "trailer"))}
+              >
+                <FilmIcon size={15} />
+                <span>{mode === "trailer" ? "Quay lại phim" : "Trailer"}</span>
+              </button>
+            )}
 
-          {movie?.slug && (
             <button
               type="button"
-              className={`chip ${isFav ? "active" : ""}`}
-              onClick={toggleFavorite}
-              style={{ cursor: "pointer" }}
+              className={`tool-btn ${hideBurnIn ? "tool-btn--active" : ""}`}
+              onClick={() => setHideBurnIn((v) => !v)}
             >
-              {isFav ? "❤️ Đã lưu" : "🤍 Lưu phim"}
+              <ShieldIcon size={15} />
+              <span>Che QC: {hideBurnIn ? "Bật" : "Tắt"}</span>
             </button>
-          )}
 
-          {trailerEmbed && (
-            <button
-              type="button"
-              className={`chip ${mode === "trailer" ? "active" : ""}`}
-              onClick={() => setMode((m) => (m === "trailer" ? "auto" : "trailer"))}
-              style={{ cursor: "pointer" }}
-            >
-              🎬 {mode === "trailer" ? "Quay lại Phim" : "Xem Trailer"}
+            {m3u8Url && embedUrl && (
+              <button
+                type="button"
+                className="tool-btn"
+                onClick={() => setMode(useM3u8 ? "embed" : "m3u8")}
+              >
+                <ServerIcon size={15} />
+                <span>Luồng: {useM3u8 ? "M3U8" : "Embed"}</span>
+              </button>
+            )}
+
+            <button type="button" className="tool-btn" onClick={handleShare}>
+              <ShareIcon size={15} />
+              <span>Chia sẻ</span>
             </button>
-          )}
 
-          <button
-            type="button"
-            className={`chip ${hideBurnIn ? "active" : ""}`}
-            onClick={() => setHideBurnIn((v) => !v)}
-            style={{ cursor: "pointer" }}
-          >
-            🛡️ Che QC: {hideBurnIn ? "Bật" : "Tắt"}
-          </button>
-
-          {m3u8Url && embedUrl && (
-            <button
-              type="button"
-              className="chip"
-              onClick={() => setMode(useM3u8 ? "embed" : "m3u8")}
-              style={{ cursor: "pointer" }}
-            >
-              ⚙️ Luồng: {useM3u8 ? "M3U8" : "Embed"}
-            </button>
-          )}
+            {useM3u8 && (
+              <button
+                type="button"
+                className={`tool-btn ${showShortcuts ? "tool-btn--active" : ""}`}
+                onClick={() => setShowShortcuts((v) => !v)}
+                aria-label="Phím tắt bàn phím"
+              >
+                <KeyboardIcon size={15} />
+                <span>Phím tắt</span>
+              </button>
+            )}
+          </div>
         </div>
+
+        {showShortcuts && (
+          <div className="shortcuts-box">
+            <span><kbd className="kbd">Space</kbd> Phát / Tạm dừng</span>
+            <span><kbd className="kbd">←</kbd><kbd className="kbd">→</kbd> Tua ±10 giây</span>
+            <span><kbd className="kbd">F</kbd> Toàn màn hình</span>
+            <span><kbd className="kbd">M</kbd> Tắt / Bật tiếng</span>
+            <span><kbd className="kbd">L</kbd> Chế độ rạp phim</span>
+            <span><kbd className="kbd">N</kbd> Tập tiếp theo</span>
+          </div>
+        )}
       </div>
 
-      {/* Chọn Server */}
-      {validServers.length > 1 && (
-        <div className="chips" style={{ marginTop: 12 }}>
-          {validServers.map((sv, i) => (
-            <button
-              key={i}
-              type="button"
-              className={`chip ${i === sIdx ? "active" : ""}`}
-              onClick={() => {
-                setSIdx(i);
-                setResumeTime(0);
-              }}
-              style={{ cursor: "pointer" }}
-            >
-              {sv.server_name || `Server #${i + 1}`}
-            </button>
-          ))}
-        </div>
-      )}
+      {/* Server & Episode Selector Panel */}
+      <div className="ep-panel">
+        {validServers.length > 1 && (
+          <>
+            <div className="ep-panel__row" style={{ marginBottom: 10 }}>
+              <h2 className="ep-panel__title">
+                <ServerIcon size={16} />
+                <span>Nguồn phát ({validServers.length} server)</span>
+              </h2>
+              <span style={{ fontSize: 12.5, color: "var(--text-2)" }}>
+                Ưu tiên <strong style={{ color: "var(--green)" }}>Bản Sạch</strong> ít quảng cáo
+              </span>
+            </div>
 
-      {/* Thanh tìm nhanh tập (hiện khi phim có trên 12 tập) */}
-      {episodes.length > 12 && (
-        <div style={{ marginTop: 12, display: "flex", alignItems: "center", gap: 10 }}>
-          <input
-            type="text"
-            placeholder={`Tìm tập (1 - ${episodes.length})...`}
-            value={epSearch}
-            onChange={(e) => setEpSearch(e.target.value)}
-            style={{
-              padding: "6px 12px",
-              borderRadius: 999,
-              border: "1px solid rgba(0,0,0,0.15)",
-              fontSize: 14,
-              width: 190,
-              outline: "none"
-            }}
-          />
-          <span style={{ fontSize: 13, opacity: 0.7 }}>
-            Đang phát: <b>{currentEp.name || `Tập ${eIdx + 1}`}</b>
-          </span>
-        </div>
-      )}
+            <div className="server-tabs">
+              {validServers.map((sv, i) => {
+                const clean = String(sv.server_name || "").includes("Bản Sạch");
+                return (
+                  <button
+                    key={i}
+                    type="button"
+                    className={`server-tab ${i === sIdx ? "server-tab--active" : ""}`}
+                    onClick={() => {
+                      setSIdx(i);
+                      setResumeTime(0);
+                      setResumedBanner(0);
+                      if (eIdx >= (sv.server_data?.length || 0)) {
+                        setEIdx(0);
+                      }
+                    }}
+                  >
+                    {clean && <span className="server-dot" aria-hidden="true" />}
+                    <span>{sv.server_name || `Server #${i + 1}`}</span>
+                  </button>
+                );
+              })}
+            </div>
+          </>
+        )}
 
-      {/* Danh sách tập (có đánh dấu tập đã xem và giới hạn chiều cao cuộn mượt) */}
-      <div
-        className="chips"
-        style={{
-          marginTop: 12,
-          maxHeight: 210,
-          overflowY: "auto",
-          paddingRight: 4
-        }}
-      >
-        {filteredEpisodes.map(({ ep, idx }) => {
-          const isCurrent = idx === eIdx && mode !== "trailer";
-          const isWatched = watchedEps.includes(`${sIdx}_${idx}`);
-          return (
-            <button
-              key={ep.slug || ep.name || idx}
-              type="button"
-              className={`chip ${isCurrent ? "active" : ""}`}
-              onClick={() => {
-                setMode("auto");
-                setResumeTime(0);
-                setEIdx(idx);
-              }}
-              style={{
-                cursor: "pointer",
-                opacity: !isCurrent && isWatched ? 0.65 : 1,
-                border:
-                  !isCurrent && isWatched
-                    ? "1px dashed rgba(31, 77, 54, 0.5)"
-                    : undefined
-              }}
-              title={isWatched ? "Đã xem" : ""}
-            >
-              {ep.name || `Tập ${idx + 1}`}
-            </button>
-          );
-        })}
+        <div className="ep-panel__row">
+          <h2 className="ep-panel__title">
+            <span>Danh sách tập ({episodes.length})</span>
+            <span style={{ fontSize: 13, fontWeight: 600, color: "var(--brand-hover)" }}>
+              · Đang phát: {currentEp.name || `Tập ${eIdx + 1}`}
+            </span>
+          </h2>
+
+          {episodes.length > 12 && (
+            <input
+              type="text"
+              className="ep-search-input"
+              placeholder={`Tìm nhanh tập (1 - ${episodes.length})...`}
+              value={epSearch}
+              onChange={(e) => setEpSearch(e.target.value)}
+              aria-label="Tìm nhanh số tập"
+            />
+          )}
+        </div>
+
+        {/* Episode Range Chunks for Long Series */}
+        {!isSearchingEp && totalChunks > 1 && (
+          <div className="ep-chunks no-scrollbar">
+            {Array.from({ length: totalChunks }).map((_, ci) => {
+              const start = ci * CHUNK_SIZE + 1;
+              const end = Math.min(episodes.length, (ci + 1) * CHUNK_SIZE);
+              return (
+                <button
+                  key={ci}
+                  type="button"
+                  className={`ep-chunk ${ci === activeChunk ? "ep-chunk--active" : ""}`}
+                  onClick={() => setActiveChunk(ci)}
+                >
+                  Tập {start} – {end}
+                </button>
+              );
+            })}
+          </div>
+        )}
+
+        <div className="ep-grid">
+          {visibleEpisodes.map(({ ep, idx }) => {
+            const isCurrent = idx === eIdx && mode !== "trailer";
+            const isWatched = watchedEps.includes(`${sIdx}_${idx}`);
+            return (
+              <button
+                key={ep.slug || ep.name || idx}
+                type="button"
+                className={`ep-btn ${
+                  isCurrent ? "ep-btn--active" : isWatched ? "ep-btn--watched" : ""
+                }`}
+                onClick={() => selectEpisode(idx)}
+                title={isWatched ? "Đã xem" : ep.name || `Tập ${idx + 1}`}
+              >
+                {ep.name || `Tập ${idx + 1}`}
+              </button>
+            );
+          })}
+        </div>
       </div>
     </div>
   );
